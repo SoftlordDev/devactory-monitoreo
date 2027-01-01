@@ -148,42 +148,50 @@ async function pedirPermiso(tope) {
     return {};
   }
 }
-// Devuelve {hallazgos, frase} o {sinRespuesta} o {rechazado}. La credencial nunca se muestra.
+// Cada recurso se pide y falla por separado (la etiqueta del usuario puede no alcanzar al storage): se usa lo que contestó,
+// lo anotado de lo otro se conserva y el aviso dice qué no se pudo leer. La credencial nunca se muestra.
+// Devuelve {hallazgos, frase, sinLeer: claves a conservar, rechazado, sinRespuesta: nombres de lo no leído}.
 async function consultarContabo(ids) {
   const limite = Date.now() + TOPE_CONTABO;
   const resta = () => Math.max(1, limite - Date.now());
   permiso ??= pedirPermiso(resta());
   const p = await permiso;
-  if (p.rechazado) return { rechazado: true };
-  if (!p.ficha) return { sinRespuesta: true };
-  const leer = async (ruta) => {
-    const r = await pedir(CONTABO + ruta, { cabeceras: { Authorization: `Bearer ${p.ficha}`, 'x-request-id': crypto.randomUUID() }, tope: resta() });
-    if ([401, 403].includes(r.codigo)) throw new Error('rechazado');
-    if (r.codigo !== 200) throw new Error('sin');
-    const d = JSON.parse(r.texto).data?.[0];
-    if (!d) throw new Error('sin');
-    return d;
+  const res = { hallazgos: {}, frase: '', sinLeer: [], rechazado: [], sinRespuesta: [] };
+  const leer = async (que, claves, ruta, usar) => {
+    let motivo = p.rechazado ? res.rechazado : res.sinRespuesta;
+    if (p.ficha) {
+      const r = await pedir(CONTABO + ruta, { cabeceras: { Authorization: `Bearer ${p.ficha}`, 'x-request-id': crypto.randomUUID() }, tope: resta() });
+      if ([401, 403].includes(r.codigo)) motivo = res.rechazado;
+      else if (r.codigo === 200) {
+        try {
+          const d = JSON.parse(r.texto).data?.[0];
+          if (d) { usar(d); return; }
+        } catch { /* cuenta como que no contestó */ }
+      }
+    }
+    res.sinLeer.push(...claves);
+    if (!motivo.includes(que)) motivo.push(que);
   };
-  const hallazgos = {};
-  let frase = '';
-  try {
-    if (ids.instancia) {
-      const i = await leer(`/v1/compute/instances/${encodeURIComponent(ids.instancia)}`);
+  const pedidos = [];
+  if (ids.instancia) {
+    pedidos.push(leer('el estado del servidor', ['contabo/estado', 'contabo/cancelacion'], `/v1/compute/instances/${encodeURIComponent(ids.instancia)}`, (i) => {
       const como = i.status === 'running' ? 'encendido' : ESTADOS[i.status] || String(i.status).slice(0, 40);
-      frase = `Contabo dice que el servidor figura ${como}.`;
-      if (i.status !== 'running') hallazgos['contabo/estado'] = `Contabo: el servidor figura ${como}${i.errorMessage ? ` (${String(i.errorMessage).slice(0, 200)})` : ''}. Mirar: panel de Contabo.`;
-      if (i.cancelDate) hallazgos['contabo/cancelacion'] = `Contabo: el servidor tiene la cancelación programada para el ${String(i.cancelDate).slice(0, 10)}. Mirar: panel de Contabo.`;
-    }
-    if (ids.storage) {
-      const a = await leer(`/v1/object-storages/${encodeURIComponent(ids.storage)}`);
-      if (a.cancelDate) hallazgos['contabo/storage-cancelacion'] = `Contabo: el storage tiene la cancelación programada para el ${String(a.cancelDate).slice(0, 10)}. Mirar: panel de Contabo.`;
-      const u = await leer(`/v1/object-storages/${encodeURIComponent(ids.storage)}/stats`);
-      if (u.usedSpacePercentage >= 80) hallazgos['contabo/storage'] = `Contabo: el storage está al ${Math.round(u.usedSpacePercentage)} % (avisa desde 80 %). Mirar: panel de Contabo y xdoc-nube estado.`;
-    }
-  } catch (e) {
-    return e.message === 'rechazado' ? { rechazado: true } : { sinRespuesta: true, frase };
+      res.frase = `Contabo dice que el servidor figura ${como}.`;
+      if (i.status !== 'running') res.hallazgos['contabo/estado'] = `Contabo: el servidor figura ${como}${i.errorMessage ? ` (${String(i.errorMessage).slice(0, 200)})` : ''}. Mirar: panel de Contabo.`;
+      if (i.cancelDate) res.hallazgos['contabo/cancelacion'] = `Contabo: el servidor tiene la cancelación programada para el ${String(i.cancelDate).slice(0, 10)}. Mirar: panel de Contabo.`;
+    }));
   }
-  return { hallazgos, frase };
+  if (ids.storage) {
+    const ruta = `/v1/object-storages/${encodeURIComponent(ids.storage)}`;
+    pedidos.push(leer('el storage', ['contabo/storage-cancelacion'], ruta, (a) => {
+      if (a.cancelDate) res.hallazgos['contabo/storage-cancelacion'] = `Contabo: el storage tiene la cancelación programada para el ${String(a.cancelDate).slice(0, 10)}. Mirar: panel de Contabo.`;
+    }));
+    pedidos.push(leer('el storage', ['contabo/storage'], `${ruta}/stats`, (u) => {
+      if (u.usedSpacePercentage >= 80) res.hallazgos['contabo/storage'] = `Contabo: el storage está al ${Math.round(u.usedSpacePercentage)} % (avisa desde 80 %). Mirar: panel de Contabo y xdoc-nube estado.`;
+    }));
+  }
+  await Promise.all(pedidos);
+  return res;
 }
 
 // ---------------------------------------------------------------- clientes y certificados
@@ -207,6 +215,10 @@ function certificado(st, host, vence, avisos) {
 }
 
 // ---------------------------------------------------------------- un servidor
+const noLeido = (c) => {
+  const que = [...c.rechazado, ...c.sinRespuesta.filter((q) => !c.rechazado.includes(q))];
+  return que.length ? ` No se pudo leer de Contabo: ${que.join(' ni ')}.` : '';
+};
 const hora = (t) => new Date(t * 1000).toLocaleString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
 
 async function revisar(s, previo) {
@@ -230,7 +242,10 @@ async function revisar(s, previo) {
   if (avisarContabo && (nuevoCaido || (resumen.tipo !== 'caido' && ahora - st.contabo >= CADA_CONTABO))) contabo = await consultarContabo(s.contabo);
 
   if (resumen.tipo === 'caido') {
-    const dice = !avisarContabo ? '' : contabo?.frase ? ` ${contabo.frase}` : contabo?.rechazado ? ' Contabo rechazó la credencial.' : contabo ? ' Contabo no contestó.' : '';
+    let dice = '';
+    if (contabo?.frase) dice = ` ${contabo.frase}${noLeido(contabo)}`;
+    else if (contabo?.rechazado.length) dice = ' Contabo rechazó la credencial.';
+    else if (contabo?.sinRespuesta.length) dice = ' Contabo no contestó.';
     hay.caido = `el servidor no contesta desde afuera (afecta a todos los clientes).${dice} Mirar: panel de Contabo y ssh. Si ya llegó el aviso de nginx desde el servidor, es lo mismo.`;
     conservar.push('');
   } else if (resumen.tipo === 'clave') {
@@ -241,10 +256,14 @@ async function revisar(s, previo) {
     if (ahora - (datos.rapida || 0) > RAPIDA_VIEJA) hay.rapida = `"vigilar" dejó de correr: la última corrida rápida fue ${min(datos.rapida)}. Mirar: cat /etc/cron.d/xdoc-nube; tail /var/log/xdoc-nube-vigilar.log`;
     if (ahora - (datos.completa || 0) > COMPLETA_VIEJA) hay.completa = `la vigilancia de respaldos dejó de correr: la última fue ${min(datos.completa)}. Mirar: tail /var/log/xdoc-nube-vigilar.log; sudo xdoc-nube vigilar`;
     if (datos.telegram_fallo) {
-      const sinSalir = [...datos.servidor.problemas.filter((p) => p.firme && !p.avisado).map((p) => `servidor: ${p.texto}`),
-        ...datos.clientes.flatMap((c) => (c.problemas || []).filter((p) => p.firme && !p.avisado).map((p) => `${c.codigo}: ${p.texto}`))];
-      hay.telegram = `el servidor no puede avisar por Telegram. Sin avisar: ${sinSalir.slice(0, 15).join('; ') || 'nada por ahora'}. Mirar: sudo xdoc-nube vigilar`;
+      hay.telegram = 'el servidor no puede avisar por Telegram. Mirar: sudo xdoc-nube vigilar';
+      // Uno por problema y con la clave del resumen (el texto cambia con el porcentaje): cada uno sale una vez.
+      const todos = [...datos.servidor.problemas.map((p) => ['servidor', p]),
+        ...datos.clientes.flatMap((c) => (c.problemas || []).map((p) => [c.codigo, p]))];
+      for (const [quien, p] of todos) if (p.firme && !p.avisado) hay[`sin-avisar/${p.clave || `${quien}/${p.texto}`}`] = `Sin avisar: ${quien}: ${p.texto}`;
     }
+    // Los que ya no figuran salen sin "volvió": eso lo dice el servidor cuando vuelve a mandar.
+    for (const k of Object.keys(st.problemas)) if (k.startsWith('sin-avisar/')) soltar.add(k);
     const servidorRoto = datos.servidor.problemas.some((p) => p.pieza);
     const activos = datos.clientes.filter((c) => ['activo', 'prueba'].includes(c.estado) && !c.ventana);
     const pruebas = await Promise.all(activos.map(async (c) => ({ c, r: await probarCliente(c.url) })));
@@ -263,14 +282,18 @@ async function revisar(s, previo) {
     for (const [host, vence] of vistos) certificado(st, host, vence, res.certificados);
   }
 
-  // Lo de Contabo: solo se da por resuelto si hoy se pudo preguntar.
-  if (contabo?.hallazgos) {
-    if (resumen.tipo !== 'caido') { Object.assign(hay, contabo.hallazgos); st.contabo = ahora; }
-  } else {
+  // Lo de Contabo: solo se da por resuelto lo que hoy se pudo leer.
+  if (!contabo) {
     conservar.push('contabo/');
-    if (contabo?.rechazado) {
-      hay['contabo/credencial'] = 'Contabo rechaza la credencial de solo lectura: no se está mirando el estado del servidor ni del storage.';
-      if (resumen.tipo !== 'caido') st.contabo = ahora;
+  } else {
+    for (const k of contabo.sinLeer) iguales.add(k);
+    // Sin saber si todavía la rechaza, lo de la credencial queda como estaba.
+    if (contabo.sinRespuesta.length) iguales.add('contabo/credencial');
+    if (contabo.rechazado.length) hay['contabo/credencial'] = `Contabo rechaza la credencial de solo lectura: no se está mirando ${contabo.rechazado.join(' ni ')}.`;
+    if (resumen.tipo !== 'caido') {
+      for (const [k, texto] of Object.entries(contabo.hallazgos)) hay[k] = texto + noLeido(contabo);
+      // Si algo no contestó se vuelve a preguntar en la corrida siguiente.
+      if (!contabo.sinRespuesta.length) st.contabo = ahora;
     }
   }
 
@@ -317,23 +340,29 @@ async function principal() {
   if (parado()) return 0;
   const estado = leerEstado(archivo);
   const resultados = await Promise.all(servidores.map((s) => revisar(s, estado.servidores[s.nombre])));
-  const lineas = resultados.flatMap((r) => [...r.altas.map((a) => a.linea), ...r.certificados.map((c) => c.linea), ...r.bajas.map((b) => b.linea)]);
+  // Cada renglón con lo que hay que anotar si sale.
+  const todas = resultados.flatMap((r) => [
+    ...r.altas.map((a) => ({ linea: a.linea, anotar: () => { r.st.problemas[a.k].avisado = true; } })),
+    ...r.certificados.map((c) => ({ linea: c.linea, anotar: () => { r.st.certificados.push(c.clave); } })),
+    ...r.bajas.map((b) => ({ linea: b.linea, anotar: () => { delete r.st.problemas[b.k]; } })),
+  ]);
   let enviado = true;
-  if (lineas.length) {
-    let texto = `XDoc en la nube, visto desde afuera (${hora(ahora)})\n${lineas.join('\n')}`;
-    if (texto.length > 3900) texto = texto.slice(0, 3850) + '\n… y más';
-    enviado = await avisar(texto);
-  }
-  const nuevo = { servidores: {} };
-  resultados.forEach((r, i) => {
-    // Si el aviso no salió, nada cuenta como avisado ni como resuelto: la corrida siguiente lo repite.
-    if (enviado) {
-      for (const a of r.altas) r.st.problemas[a.k].avisado = true;
-      for (const b of r.bajas) delete r.st.problemas[b.k];
-      for (const c of r.certificados) r.st.certificados.push(c.clave);
+  const van = [];
+  if (todas.length) {
+    // Telegram no acepta más de 4096 letras: lo que no entra no se da por avisado y sale en la corrida siguiente.
+    let texto = `XDoc en la nube, visto desde afuera (${hora(ahora)})`;
+    for (const t of todas) {
+      if (van.length && texto.length + t.linea.length >= 3900) break;
+      texto += `\n${t.linea}`;
+      van.push(t);
     }
-    nuevo.servidores[servidores[i].nombre] = r.st;
-  });
+    if (van.length < todas.length) texto += '\n… y más en la corrida siguiente';
+    enviado = await avisar(texto.slice(0, 4000));
+  }
+  // Si el aviso no salió, nada cuenta como avisado ni como resuelto: la corrida siguiente lo repite.
+  if (enviado) for (const t of van) t.anotar();
+  const nuevo = { servidores: {} };
+  resultados.forEach((r, i) => { nuevo.servidores[servidores[i].nombre] = r.st; });
   guardarEstado(archivo, nuevo);
   return enviado && !resultados.some((r) => r.error) ? 0 : 1;
 }

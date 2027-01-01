@@ -62,6 +62,7 @@ function atender(req, res) {
     if (e.contabo === 'caido') return json(500, {});
     if (!req.headers['x-request-id'] || req.headers.authorization !== 'Bearer ficha-de-juguete') return json(401, {});
     if (ruta === '/v1/compute/instances/123') return json(200, { data: [{ status: e.estado || 'running', cancelDate: e.cancelado || '', errorMessage: e.error || '' }] });
+    if (ruta.startsWith('/v1/object-storages') && e.storage_codigo) return json(e.storage_codigo, {});
     if (ruta === '/v1/object-storages/alm-1') return json(200, { data: [{ status: 'READY', totalPurchasedSpaceTB: 1 }] });
     if (ruta === '/v1/object-storages/alm-1/stats') return json(200, { data: [{ usedSpacePercentage: e.storage || 10 }] });
     return json(404, {});
@@ -203,6 +204,22 @@ escenario '{"resumen":503}'; correr; chequear "la siguiente lo manda" [ "$CODIGO
 correr; chequear "y no lo repite" [ "$(mensajes)" = 0 ]
 de_nuevo; escenario '{"telegram_fallo":true,"servidor":[{"texto":"el disco esta al 91 %","firme":true,"avisado":false,"pieza":false}]}'; correr
 chequear "lo que el servidor no pudo mandar lo manda GitHub" dice 'Sin avisar: servidor: el disco esta al 91 %'
+DISCO='{"clave":"servidor/disco","texto":"el disco esta al 91 %","firme":true,"avisado":false,"pieza":false}'
+SQL='{"clave":"ensayo-a/sql","texto":"el contenedor de SQL no esta corriendo","firme":true,"avisado":false,"pieza":true}'
+de_nuevo; escenario "{\"telegram_fallo\":true,\"servidor\":[$DISCO]}"; correr
+chequear "sin Telegram en el servidor: el primero sale" dice 'Sin avisar: servidor: el disco esta al 91 %'
+dos="{\"telegram_fallo\":true,\"servidor\":[$DISCO],\"clientes\":[{\"codigo\":\"ensayo-a\",\"codigo_http\":503,\"problemas\":[$SQL]}]}"
+escenario "$dos"; correr
+chequear "el segundo problema también sale" dice 'Sin avisar: ensayo-a: el contenedor de SQL no esta corriendo'
+chequear "y solo él" [ "$(mensajes)-$(renglones)" = 1-1 ]
+correr; chequear "una corrida más no repite" [ "$(mensajes)" = 0 ]
+escenario "${dos/91 %/93 %}"; correr; chequear "si solo cambia el porcentaje, tampoco" [ "$(mensajes)" = 0 ]
+escenario; correr
+chequear "vuelto Telegram: un solo «volvió», el de Telegram" [ "$(renglones)-$(grep -c 'VOLVIÓ: nube-de-juguete: el servidor no puede avisar' "$tmp/mensajes.txt")" = 1-1 ]
+de_nuevo; MUCHOS=$(node -e 'console.log(JSON.stringify({telegram_fallo: true, servidor: Array.from({length: 40}, (_, i) => ({clave: `servidor/p${i}`, texto: `problema ${i} ${"x".repeat(100)}`, firme: true, avisado: false}))}))')
+escenario "$MUCHOS"; correr; cp "$tmp/mensajes.txt" "$tmp/juntos.txt"
+correr; cat "$tmp/mensajes.txt" >>"$tmp/juntos.txt"
+chequear "lo que no entra en un mensaje sale en el siguiente, una vez" [ "$(grep -c 'Sin avisar' "$tmp/juntos.txt")-$(grep -o 'problema [0-9]* ' "$tmp/juntos.txt" | sort -u | wc -l | tr -d ' ')" = 40-40 ]
 
 echo "11. Contabo cada hora"
 de_nuevo; escenario; correr
@@ -215,6 +232,23 @@ chequear "storage al 80 %" dice 'el storage está al 85 %'
 chequear "un mensaje con los tres" [ "$(mensajes)-$(renglones)" = 1-3 ]
 escenario; escenario '{"adelanto":600}'; ADELANTO=600; correr; chequear "antes de la hora no se da por resuelto" [ "$(mensajes)" = 0 ]
 escenario '{"adelanto":3700}'; ADELANTO=3700; correr; chequear "a la hora, los tres resueltos" [ "$(grep -c VOLVI "$tmp/mensajes.txt")" = 3 ]
+for codigo in 403 500; do
+    de_nuevo; escenario; correr
+    escenario "{\"resumen\":503,\"estado\":\"stopped\",\"storage_codigo\":$codigo}"; correr
+    chequear "$codigo solo en el storage: el servidor caído igual dice su estado" dice 'Contabo dice que el servidor figura detenido'
+    chequear "$codigo: y qué no se pudo leer" dice 'No se pudo leer de Contabo: el storage'
+    de_nuevo; escenario "{\"estado\":\"error\",\"cancelado\":\"2027-03-01\",\"storage_codigo\":$codigo}"; correr
+    chequear "$codigo: en la consulta por hora sale el estado de error" dice 'figura con error'
+    chequear "$codigo: y la cancelación" dice 'cancelación programada para el 2027-03-01'
+    chequear "$codigo: diciendo que el storage no se leyó" dice 'No se pudo leer de Contabo: el storage'
+    de_nuevo; escenario '{"storage":85}'; correr
+    escenario "{\"storage_codigo\":$codigo,\"adelanto\":3700}"; ADELANTO=3700; correr
+    chequear "$codigo: el storage que no se leyó no se da por resuelto" no_dice 'VOLVIÓ'
+    ADELANTO=0
+done
+de_nuevo; escenario '{"storage_codigo":403}'; correr; chequear "403 en el storage sin otra novedad: avisa qué no se mira" dice 'no se está mirando el storage.'
+escenario '{"storage_codigo":403,"adelanto":3700}'; ADELANTO=3700; correr; chequear "una sola vez" [ "$(mensajes)" = 0 ]
+ADELANTO=0
 de_nuevo; escenario '{"contabo":"rechaza"}'; correr; chequear "credencial rechazada: avisa" dice 'rechaza la credencial'
 escenario '{"contabo":"rechaza","adelanto":3700}'; ADELANTO=3700; correr; chequear "una sola vez" [ "$(mensajes)" = 0 ]
 ADELANTO=0
