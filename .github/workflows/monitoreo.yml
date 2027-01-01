@@ -70,6 +70,47 @@ jobs:
             bash vigilar.sh sitios.txt estado-monitoreo.txt
           fi
 
+  # Los servidores de XDoc en la nube. Trabajo aparte, con su propio estado: lo de arriba no cambia. Sin el secreto
+  # SERVIDORES termina sin hacer nada. Tiene credenciales: las acciones van fijadas por commit, no por etiqueta.
+  servidores:
+    if: github.event.schedule != '17 3 1 * *' && inputs.url_de_prueba == ''
+    runs-on: ubuntu-latest
+    # Comparte la cola con «vigilar»: si se cuelga, demora la corrida siguiente.
+    timeout-minutes: 3
+    env:
+      CONFIGURADO: ${{ secrets.SERVIDORES != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # La clave no empieza como la de «vigilar»: ninguno puede tomar el estado del otro. El estado va cifrado entero.
+      - name: Recuperar el estado anterior
+        if: env.CONFIGURADO == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: estado-servidores.bin
+          key: servidores-estado-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: servidores-estado-
+
+      - name: Mirar los servidores
+        env:
+          SERVIDORES: ${{ secrets.SERVIDORES }}
+          CONTABO_CLIENT_ID: ${{ secrets.CONTABO_CLIENT_ID }}
+          CONTABO_CLIENT_SECRET: ${{ secrets.CONTABO_CLIENT_SECRET }}
+          CONTABO_API_USER: ${{ secrets.CONTABO_API_USER }}
+          CONTABO_API_PASSWORD: ${{ secrets.CONTABO_API_PASSWORD }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          LLAVE: ${{ vars.LLAVE_MONITOREO }}
+        run: bash servidores.sh estado-servidores.bin
+
+      # También en rojo: lo que se avisó no se repite en la corrida siguiente.
+      - name: Guardar el estado
+        if: always() && env.CONFIGURADO == 'true' && hashFiles('estado-servidores.bin') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: estado-servidores.bin
+          key: servidores-estado-${{ github.run_id }}-${{ github.run_attempt }}
+
   # GitHub apaga los workflows programados de un repo público tras 60 días sin actividad, y este repo casi no va a
   # tener commits. Volver a habilitarlo una vez por mes reinicia esa cuenta sin ensuciar el historial con commits vacíos.
   mantener-activo:

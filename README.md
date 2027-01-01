@@ -32,3 +32,21 @@ cuando no queda nada; el workflow la pasa a `vigilar.sh` como `LLAVE`. Es un JSO
   extendida, avisa; y avisa cuando vuelve. Si Soporte no responde no se avisa: eso ya es una caída de Soporte. Si la credencial es rechazada, avisa una vez.
   Necesita el secret `LATIDOS_CLAVE_MONITOR` (la credencial de solo lectura) y la variable de repo `LATIDOS_EQUIPO`; sin ellos no mira.
 - `bash probar.sh` cubre todo esto con un Telegram y un sitio de juguete (tarda un par de minutos por las esperas entre reintentos).
+
+## Servidores de XDoc en la nube (T-690)
+
+El trabajo `servidores` del mismo workflow corre `servidores.sh` (lógica en `servidores.mjs`), con su propio estado y sin
+tocar lo de arriba. **Sin el secreto `SERVIDORES` termina bien y no hace nada.** No corre en la prueba a mano
+(`url_de_prueba`) ni en la renovación mensual, y tiene 3 minutos de tope porque comparte la cola con `vigilar`.
+
+Por cada servidor lee su resumen privado (cabecera con clave) y avisa: el servidor no contesta o rechaza la clave, `vigilar`
+dejó de correr (15 min la corrida rápida, 40 la completa), un cliente que no contesta y el servidor no informó, certificados
+(14 y 3 días) y, con un usuario de **solo lectura** de Contabo, el estado del servidor y del storage. `silenciar` en el
+servidor y `STOP TODO` lo callan.
+
+- Secretos: `SERVIDORES` (JSON: `[{"nombre","resumen","clave","contabo":{"instancia","storage"}}]`), `CONTABO_CLIENT_ID`,
+  `CONTABO_CLIENT_SECRET`, `CONTABO_API_USER`, `CONTABO_API_PASSWORD`; Telegram usa los de arriba. Conviene cargarlos en un
+  entorno de GitHub limitado a `main` y poner `environment:` en el trabajo.
+- **Este repo es público:** el registro solo dice «revisado», «sin configurar» o «ERROR», y el estado guardado en la caché va
+  cifrado entero. Un error propio (secreto mal escrito, resumen que no es JSON, Telegram) deja el trabajo en rojo.
+- Prueba local: `bash probar-servidores.sh` (servidor, Contabo y Telegram de juguete; necesita `node` y `openssl`).
